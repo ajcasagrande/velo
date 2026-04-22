@@ -153,8 +153,7 @@ impl ShmTransportBuilder {
         // assigns one via `start()`).
         let bootstrap = match self.bootstrap_socket_path {
             Some(p) => p,
-            None => runtime_dir()?
-                .join(format!("shm-{}.sock", uuid::Uuid::new_v4())),
+            None => runtime_dir()?.join(format!("shm-{}.sock", uuid::Uuid::new_v4())),
         };
         // Clean up any stale socket from a prior process crash.
         let _ = std::fs::remove_file(&bootstrap);
@@ -169,7 +168,10 @@ impl ShmTransportBuilder {
         }
 
         let mut entries: HashMap<String, Vec<u8>> = HashMap::new();
-        entries.insert("shm".into(), bootstrap.to_string_lossy().as_bytes().to_vec());
+        entries.insert(
+            "shm".into(),
+            bootstrap.to_string_lossy().as_bytes().to_vec(),
+        );
         entries.insert("host".into(), our_hostname().into_bytes());
         entries.insert("uid".into(), our_uid().to_string().into_bytes());
         let encoded = rmp_serde::to_vec(&entries).context("encode WorkerAddress")?;
@@ -327,9 +329,7 @@ impl Transport for ShmTransport {
             while let Some((msg_type, header, payload)) = frame_rx.recv().await {
                 let sender = match msg_type {
                     MessageType::Message => &adapter.message_stream,
-                    MessageType::Response | MessageType::ShuttingDown => {
-                        &adapter.response_stream
-                    }
+                    MessageType::Response | MessageType::ShuttingDown => &adapter.response_stream,
                     MessageType::Ack | MessageType::Event => &adapter.event_stream,
                 };
                 if sender.send_async((header, payload)).await.is_err() {
@@ -462,11 +462,7 @@ impl Transport for ShmTransport {
     }
 }
 
-fn task_forward_slow(
-    t: &ShmTransport,
-    id: crate::InstanceId,
-    task: WriteTask,
-) {
+fn task_forward_slow(t: &ShmTransport, id: crate::InstanceId, task: WriteTask) {
     let rt = match t.runtime.get() {
         Some(rt) => rt.clone(),
         None => {
@@ -511,9 +507,7 @@ fn task_forward_slow(
             }
         };
         let bootstrap_path = match peer_info.worker_address().get_entry("shm") {
-            Ok(Some(b)) => PathBuf::from(
-                std::str::from_utf8(b.as_ref()).unwrap_or_default(),
-            ),
+            Ok(Some(b)) => PathBuf::from(std::str::from_utf8(b.as_ref()).unwrap_or_default()),
             _ => {
                 task.on_error("peer missing shm endpoint");
                 return;

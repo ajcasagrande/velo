@@ -81,8 +81,8 @@ pub(crate) async fn heartbeat_receiver(
     health: Arc<ConnHealth>,
     cancel: CancellationToken,
 ) {
-    use tokio::io::AsyncReadExt;
     use super::bootstrap::{FRAME_BYE, FRAME_HEARTBEAT};
+    use tokio::io::AsyncReadExt;
 
     let mut byte = [0u8; 1];
     loop {

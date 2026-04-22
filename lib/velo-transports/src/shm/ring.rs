@@ -69,7 +69,10 @@ impl Ring {
         producer_id: RingPeerId,
     ) -> Result<Self> {
         assert!(capacity.is_power_of_two(), "capacity must be power of 2");
-        assert!(slot_size > SLOT_LEN_PREFIX, "slot_size must exceed len prefix");
+        assert!(
+            slot_size > SLOT_LEN_PREFIX,
+            "slot_size must exceed len prefix"
+        );
         let total = HEADER_SIZE + (capacity as usize) * slot_size;
 
         if let Some(parent) = path.parent() {
@@ -121,15 +124,16 @@ impl Ring {
         if version != SCHEMA_V1 {
             bail!(
                 "ring schema mismatch: got {}, expected {}",
-                version, SCHEMA_V1
+                version,
+                SCHEMA_V1
             );
         }
-        let found_id =
-            RingPeerId(unsafe { (ptr.add(17) as *const u128).read_unaligned() });
+        let found_id = RingPeerId(unsafe { (ptr.add(17) as *const u128).read_unaligned() });
         if found_id != expect_producer {
             bail!(
                 "ring producer mismatch: got {:x}, expected {:x}",
-                found_id.0, expect_producer.0
+                found_id.0,
+                expect_producer.0
             );
         }
         Ok(Self::from_mmap(mmap, expect_producer))
@@ -138,8 +142,7 @@ impl Ring {
     fn from_mmap(mmap: MmapMut, peer_id: RingPeerId) -> Self {
         let ptr = mmap.as_ptr() as *mut u8;
         let capacity = unsafe { (ptr as *const u64).read_unaligned() };
-        let slot_size =
-            unsafe { (ptr.add(8) as *const u64).read_unaligned() } as usize;
+        let slot_size = unsafe { (ptr.add(8) as *const u64).read_unaligned() } as usize;
         let head = unsafe { ptr.add(128) as *const AtomicU64 };
         let tail = unsafe { ptr.add(256) as *const AtomicU64 };
         let base = unsafe { ptr.add(HEADER_SIZE) };
@@ -171,14 +174,21 @@ impl Ring {
     pub(crate) fn try_push(&self, bytes: &[u8]) -> std::result::Result<(), RingError> {
         let max = self.max_payload();
         if bytes.len() > max {
-            return Err(RingError::SlotTooSmall { bytes: bytes.len(), max });
+            return Err(RingError::SlotTooSmall {
+                bytes: bytes.len(),
+                max,
+            });
         }
         let tail_atom = unsafe { &*self.tail };
         let head_atom = unsafe { &*self.head };
         let tail = tail_atom.load(Ordering::Relaxed);
         let head = head_atom.load(Ordering::Acquire);
         if tail.wrapping_sub(head) >= self.capacity {
-            return Err(RingError::Full { tail, head, capacity: self.capacity });
+            return Err(RingError::Full {
+                tail,
+                head,
+                capacity: self.capacity,
+            });
         }
         let idx = (tail & self.mask) as usize;
         let slot_ptr = unsafe { self.base.add(idx * self.slot_size) };
@@ -211,11 +221,7 @@ impl Ring {
         dst.clear();
         dst.reserve(len);
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                slot_ptr.add(SLOT_LEN_PREFIX),
-                dst.as_mut_ptr(),
-                len,
-            );
+            std::ptr::copy_nonoverlapping(slot_ptr.add(SLOT_LEN_PREFIX), dst.as_mut_ptr(), len);
             dst.set_len(len);
         }
         head_atom.store(head.wrapping_add(1), Ordering::Release);
@@ -231,8 +237,7 @@ impl Ring {
         timeout: std::time::Duration,
     ) -> std::result::Result<(), RingError> {
         let deadline = std::time::Instant::now() + timeout;
-        let hot_spin_until =
-            std::time::Instant::now() + std::time::Duration::from_micros(10);
+        let hot_spin_until = std::time::Instant::now() + std::time::Duration::from_micros(10);
         loop {
             match self.try_push(bytes) {
                 Ok(()) => return Ok(()),
@@ -319,9 +324,7 @@ mod tests {
     fn push_spin_blocks_until_consumer_drains() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("ring.shm");
-        let r = std::sync::Arc::new(
-            Ring::create(&path, 2, 64, RingPeerId(1)).unwrap()
-        );
+        let r = std::sync::Arc::new(Ring::create(&path, 2, 64, RingPeerId(1)).unwrap());
         // Fill the 2-slot ring.
         r.try_push(b"a").unwrap();
         r.try_push(b"b").unwrap();

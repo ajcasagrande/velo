@@ -16,9 +16,9 @@ use tokio_util::codec::Decoder;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 
+use super::ring::Ring;
 use crate::MessageType;
 use crate::tcp::TcpFrameCodec;
-use super::ring::Ring;
 
 pub(crate) type DecodedFrame = (MessageType, Bytes, Bytes);
 

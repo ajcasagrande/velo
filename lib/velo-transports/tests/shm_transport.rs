@@ -12,18 +12,15 @@ use bytes::Bytes;
 use tempfile::TempDir;
 use velo_transports::shm::ShmTransportBuilder;
 use velo_transports::{
-    InstanceId, MessageType, PeerInfo, ShutdownState, Transport, TransportAdapter,
-    TransportError, TransportErrorHandler,
+    InstanceId, MessageType, PeerInfo, ShutdownState, Transport, TransportAdapter, TransportError,
+    TransportErrorHandler,
 };
 
 /// Build a `PeerInfo` for an ShmTransport using an externally-chosen
 /// InstanceId. `ShmTransport::our_instance_id()` is unset until `start()`
 /// runs, so callers thread the id through explicitly — the same pattern
 /// `VeloBackend` uses to assign a shared id across all transports it owns.
-fn shm_peer_info(
-    t: &velo_transports::shm::ShmTransport,
-    instance_id: InstanceId,
-) -> PeerInfo {
+fn shm_peer_info(t: &velo_transports::shm::ShmTransport, instance_id: InstanceId) -> PeerInfo {
     PeerInfo::new(instance_id, t.address())
 }
 
@@ -116,10 +113,9 @@ async fn shm_send_round_trip() {
         handler.clone(),
     );
 
-    let received =
-        tokio::time::timeout(Duration::from_secs(5), b_msg_rx.recv_async())
-            .await
-            .expect("timeout waiting for frame");
+    let received = tokio::time::timeout(Duration::from_secs(5), b_msg_rx.recv_async())
+        .await
+        .expect("timeout waiting for frame");
     let (hdr, pl) = received.expect("channel closed");
     assert_eq!(&hdr[..], b"hdr");
     assert_eq!(&pl[..], b"payload");
@@ -138,9 +134,8 @@ async fn shm_register_rejects_wrong_host() {
     entries.insert("shm".into(), b"/tmp/fake".to_vec());
     entries.insert("host".into(), b"SOMEONE-ELSE".to_vec());
     entries.insert("uid".into(), b"99999".to_vec());
-    let bad_addr = velo_transports::WorkerAddress::from_encoded(
-        rmp_serde::to_vec(&entries).unwrap(),
-    );
+    let bad_addr =
+        velo_transports::WorkerAddress::from_encoded(rmp_serde::to_vec(&entries).unwrap());
     let peer = PeerInfo::new(velo_transports::InstanceId::new_v4(), bad_addr);
 
     let err = t.register(peer).unwrap_err();

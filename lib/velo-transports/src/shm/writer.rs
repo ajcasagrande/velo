@@ -21,10 +21,10 @@ use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
+use super::ring::Ring;
 use crate::MessageType;
 use crate::tcp::TcpFrameCodec;
 use crate::transport::TransportErrorHandler;
-use super::ring::Ring;
 
 pub(crate) struct WriteTask {
     pub msg_type: MessageType,
