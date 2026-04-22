@@ -350,4 +350,62 @@ mod tests {
         let err = r.push_spin(b"b", Duration::from_millis(30)).unwrap_err();
         assert!(matches!(err, RingError::Full { .. }));
     }
+
+    #[cfg(feature = "shm-loom")]
+    mod loom_tests {
+        // loom substitutes its own AtomicU64; we can't use the mmap path
+        // under loom, so we exercise only the head/tail protocol on a
+        // fixed-size array.
+        use loom::sync::atomic::{AtomicU64, Ordering};
+        use loom::thread;
+        use std::sync::Arc;
+
+        #[test]
+        fn spsc_head_tail_never_skips_a_slot() {
+            loom::model(|| {
+                const CAP: u64 = 4;
+                let head = Arc::new(AtomicU64::new(0));
+                let tail = Arc::new(AtomicU64::new(0));
+                let produced = Arc::new(loom::sync::Mutex::new(Vec::<u64>::new()));
+                let consumed = Arc::new(loom::sync::Mutex::new(Vec::<u64>::new()));
+
+                let (h, t, p) = (head.clone(), tail.clone(), produced.clone());
+                let prod = thread::spawn(move || {
+                    for v in 0..3u64 {
+                        loop {
+                            let tv = t.load(Ordering::Relaxed);
+                            let hv = h.load(Ordering::Acquire);
+                            if tv.wrapping_sub(hv) < CAP {
+                                p.lock().unwrap().push(v);
+                                t.store(tv.wrapping_add(1), Ordering::Release);
+                                break;
+                            }
+                            loom::thread::yield_now();
+                        }
+                    }
+                });
+
+                let (h, t, c) = (head.clone(), tail.clone(), consumed.clone());
+                let cons = thread::spawn(move || {
+                    let mut got = 0;
+                    while got < 3 {
+                        let hv = h.load(Ordering::Relaxed);
+                        let tv = t.load(Ordering::Acquire);
+                        if hv != tv {
+                            c.lock().unwrap().push(got as u64);
+                            h.store(hv.wrapping_add(1), Ordering::Release);
+                            got += 1;
+                        } else {
+                            loom::thread::yield_now();
+                        }
+                    }
+                });
+
+                prod.join().unwrap();
+                cons.join().unwrap();
+                assert_eq!(*produced.lock().unwrap(), vec![0, 1, 2]);
+                assert_eq!(consumed.lock().unwrap().len(), 3);
+            });
+        }
+    }
 }

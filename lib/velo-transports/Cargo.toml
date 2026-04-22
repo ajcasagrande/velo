@@ -19,6 +19,7 @@ nats = ["dep:async-nats", "dep:bs58"]
 grpc = ["dep:tonic", "dep:prost", "dep:tower", "dep:hyper", "dep:http", "dep:http-body", "dep:http-body-util", "dep:hyper-util", "dep:tokio-stream"]
 zmq = ["dep:zmq"]
 shm = ["dep:memmap2"]
+shm-loom = ["shm"]
 distributed-tracing = ["velo-observability/distributed-tracing"]
 
 [dependencies]
@@ -72,6 +73,7 @@ tower = "0.5"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 paste = "1"
 tempfile = "3"
+loom = "0.7"
 
 [build-dependencies]
 tonic-build = "0.13.1"
