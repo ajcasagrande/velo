@@ -34,6 +34,11 @@ pub enum TransportError {
     /// No responders available for the peer (e.g. NATS request with no subscriber).
     #[error("No responders for peer")]
     NoResponders,
+
+    /// The peer's WorkerAddress advertises a different host or uid — not
+    /// reachable over a same-host-only transport (e.g. shm, uds).
+    #[error("peer locality mismatch")]
+    LocalityMismatch,
 }
 
 /// Error type specific to health check operations
