@@ -54,6 +54,46 @@ pub(crate) fn decode_hello(bytes: &[u8]) -> Result<HelloFrame> {
     rmp_serde::from_slice(bytes).context("deserialize HelloFrame")
 }
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Write one Hello frame to a UDS or duplex stream.
+pub(crate) async fn write_hello<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    hello: &HelloFrame,
+) -> Result<()> {
+    let bytes = encode_hello(hello)?;
+    writer.write_all(&bytes).await.context("write Hello")?;
+    writer.flush().await.context("flush Hello")?;
+    Ok(())
+}
+
+/// Read one Hello frame. Validates frame type + length before decoding.
+pub(crate) async fn read_hello<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<HelloFrame> {
+    let ty = reader.read_u8().await.context("read frame type")?;
+    if ty != FRAME_HELLO {
+        bail!("expected Hello (0x01), got 0x{:02x}", ty);
+    }
+    let len = reader.read_u32().await.context("read frame len")?;
+    if len > MAX_FRAME_LEN {
+        bail!("Hello body too large: {}", len);
+    }
+    let mut body = vec![0u8; len as usize];
+    reader.read_exact(&mut body).await.context("read Hello body")?;
+    decode_hello(&body)
+}
+
+/// Write a single-byte control frame (Heartbeat or Bye, no body).
+pub(crate) async fn write_control<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    frame_type: u8,
+) -> Result<()> {
+    writer.write_all(&[frame_type]).await.context("write control")?;
+    writer.flush().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,6 +111,25 @@ mod tests {
         let body_len = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
         let body = &bytes[5..5 + body_len as usize];
         let back = decode_hello(body).unwrap();
+        assert_eq!(back, h);
+    }
+
+    #[tokio::test]
+    async fn read_write_hello_over_pipe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut a, mut b) = tokio::io::duplex(8192);
+
+        let h = HelloFrame {
+            instance_id: 42,
+            ring_path: "/tmp/x.ring".into(),
+            ring_capacity: 128,
+            ring_slot_size: 256,
+        };
+
+        write_hello(&mut a, &h).await.unwrap();
+        a.shutdown().await.unwrap();
+
+        let back = read_hello(&mut b).await.unwrap();
         assert_eq!(back, h);
     }
 }
