@@ -32,7 +32,11 @@ use super::writer::WriteTask;
 /// Shared-memory transport for same-host, same-user peers.
 pub struct ShmTransport {
     key: TransportKey,
-    our_instance_id: crate::InstanceId,
+    /// Set by `start()` — the backend tells us our InstanceId then, so we
+    /// round-trip whichever ID the owning `VeloBackend`/`Messenger`
+    /// generated. Used for the Hello handshake + per-connection ring
+    /// filenames.
+    our_instance_id: OnceLock<crate::InstanceId>,
     bootstrap_uds_path: PathBuf,
     local_address: WorkerAddress,
     peers: Arc<DashMap<crate::InstanceId, PeerInfo>>,
@@ -144,10 +148,13 @@ impl ShmTransportBuilder {
 
     /// Build the `ShmTransport`.
     pub fn build(self) -> Result<ShmTransport> {
-        let our_instance_id = crate::InstanceId::new_v4();
+        // Bootstrap UDS path: caller-provided, or a random filename in the
+        // runtime dir (we don't know our instance_id yet — the backend
+        // assigns one via `start()`).
         let bootstrap = match self.bootstrap_socket_path {
             Some(p) => p,
-            None => runtime_dir()?.join(format!("{}.shm.sock", our_instance_id)),
+            None => runtime_dir()?
+                .join(format!("shm-{}.sock", uuid::Uuid::new_v4())),
         };
         // Clean up any stale socket from a prior process crash.
         let _ = std::fs::remove_file(&bootstrap);
@@ -170,7 +177,7 @@ impl ShmTransportBuilder {
 
         Ok(ShmTransport {
             key: self.key.unwrap_or_else(|| TransportKey::from("shm")),
-            our_instance_id,
+            our_instance_id: OnceLock::new(),
             bootstrap_uds_path: bootstrap,
             local_address,
             peers: Arc::new(DashMap::new()),
@@ -198,10 +205,11 @@ impl Default for ShmTransportBuilder {
 }
 
 impl ShmTransport {
-    /// The InstanceId this transport was built with. Must be passed to
-    /// `start()` — asserted at start time.
-    pub fn our_instance_id(&self) -> crate::InstanceId {
-        self.our_instance_id
+    /// The InstanceId this transport is bound to. Returns `None` before
+    /// `start()` has been called — the owning backend assigns the ID at
+    /// start time.
+    pub fn our_instance_id(&self) -> Option<crate::InstanceId> {
+        self.our_instance_id.get().copied()
     }
 }
 
@@ -301,10 +309,11 @@ impl Transport for ShmTransport {
         self.shutdown_state
             .set(channels.shutdown_state.clone())
             .ok();
-        assert_eq!(
-            instance_id, self.our_instance_id,
-            "ShmTransport was built with a different InstanceId"
-        );
+        // The backend picks the InstanceId; record whatever it passes.
+        // If `start()` is invoked more than once with different IDs this
+        // silently keeps the first (OnceLock semantics) — match the
+        // "started once" contract used by other transports.
+        let _ = self.our_instance_id.set(instance_id);
 
         // mpsc -> flume router. Reader tasks push DecodedFrame
         // (MessageType, header, payload) into this mpsc; the router
@@ -337,9 +346,8 @@ impl Transport for ShmTransport {
             .take()
             .expect("start called twice");
         let connections = self.connections.clone();
-        let runtime = rt.clone();
         let cancel = self.cancel_token.clone();
-        let our_id = self.our_instance_id;
+        let our_id = instance_id;
         let ring_capacity = self.ring_capacity;
         let ring_slot_size = self.ring_slot_size;
         let channel_capacity = self.channel_capacity;
@@ -347,12 +355,14 @@ impl Transport for ShmTransport {
         let stale_after = self.stale_after;
         let frame_sink = self.frame_sink.get().expect("frame_sink set above").clone();
 
-        Box::pin(async move {
+        let accept_rt = rt.clone();
+        let accept_runtime = rt.clone();
+        accept_rt.spawn(async move {
             info!("ShmTransport accept loop starting");
             loop {
                 let conn_fut = listener.accept();
                 let uds = tokio::select! {
-                    _ = cancel.cancelled() => return Ok(()),
+                    _ = cancel.cancelled() => return,
                     res = conn_fut => match res {
                         Ok((s, _)) => s,
                         Err(e) => {
@@ -373,7 +383,7 @@ impl Transport for ShmTransport {
                     }
                 };
 
-                runtime.spawn(async move {
+                accept_runtime.spawn(async move {
                     let handshake = super::bootstrap::accept_and_handshake(
                         uds,
                         our_id,
@@ -431,7 +441,9 @@ impl Transport for ShmTransport {
                     ));
                 });
             }
-        })
+        });
+
+        Box::pin(async move { Ok(()) })
     }
 
     fn shutdown(&self) {
@@ -469,7 +481,13 @@ fn task_forward_slow(
     let frame_sink = t.frame_sink.get().unwrap().clone();
     let peers = t.peers.clone();
     let connections = t.connections.clone();
-    let our_id = t.our_instance_id;
+    let our_id = match t.our_instance_id.get() {
+        Some(id) => *id,
+        None => {
+            task.on_error("transport not started (no instance_id)");
+            return;
+        }
+    };
     let cancel_root = t.cancel_token.clone();
     let ring_capacity = t.ring_capacity;
     let ring_slot_size = t.ring_slot_size;

@@ -3371,7 +3371,9 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "velo-common",
+ "velo-messenger",
  "velo-observability",
  "zmq",
 ]

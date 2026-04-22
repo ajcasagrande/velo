@@ -12,16 +12,19 @@ use bytes::Bytes;
 use tempfile::TempDir;
 use velo_transports::shm::ShmTransportBuilder;
 use velo_transports::{
-    MessageType, PeerInfo, ShutdownState, Transport, TransportAdapter, TransportError,
-    TransportErrorHandler,
+    InstanceId, MessageType, PeerInfo, ShutdownState, Transport, TransportAdapter,
+    TransportError, TransportErrorHandler,
 };
 
-/// Build a `PeerInfo` from an ShmTransport's advertised address and its
-/// builder-assigned `our_instance_id`. ShmTransport doesn't expose
-/// `peer_info()` (unlike VeloBackend); its `start()` asserts the supplied
-/// instance_id equals `our_instance_id()`, so we must thread that through.
-fn shm_peer_info(t: &velo_transports::shm::ShmTransport) -> PeerInfo {
-    PeerInfo::new(t.our_instance_id(), t.address())
+/// Build a `PeerInfo` for an ShmTransport using an externally-chosen
+/// InstanceId. `ShmTransport::our_instance_id()` is unset until `start()`
+/// runs, so callers thread the id through explicitly — the same pattern
+/// `VeloBackend` uses to assign a shared id across all transports it owns.
+fn shm_peer_info(
+    t: &velo_transports::shm::ShmTransport,
+    instance_id: InstanceId,
+) -> PeerInfo {
+    PeerInfo::new(instance_id, t.address())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -49,8 +52,8 @@ async fn shm_send_round_trip() {
             .unwrap(),
     );
 
-    let a_peer = shm_peer_info(&a);
-    let b_peer = shm_peer_info(&b);
+    let a_peer = shm_peer_info(&a, InstanceId::new_v4());
+    let b_peer = shm_peer_info(&b, InstanceId::new_v4());
 
     a.register(b_peer.clone()).unwrap();
     b.register(a_peer.clone()).unwrap();
@@ -83,8 +86,8 @@ async fn shm_send_round_trip() {
     let rt = tokio::runtime::Handle::current();
     let a_start = a.clone();
     let b_start = b.clone();
-    let a_instance = a.our_instance_id();
-    let b_instance = b.our_instance_id();
+    let a_instance = a_peer.instance_id();
+    let b_instance = b_peer.instance_id();
     let rt1 = rt.clone();
     let rt2 = rt.clone();
     tokio::spawn(async move {
@@ -106,7 +109,7 @@ async fn shm_send_round_trip() {
     let handler: Arc<dyn TransportErrorHandler> = Arc::new(PanicOnErr);
 
     a.send_message(
-        b.our_instance_id(),
+        b_peer.instance_id(),
         Bytes::from_static(b"hdr"),
         Bytes::from_static(b"payload"),
         MessageType::Message,

@@ -20,6 +20,7 @@ grpc = ["dep:tonic", "dep:prost", "dep:tower", "dep:hyper", "dep:http", "dep:htt
 zmq = ["dep:zmq"]
 shm = ["dep:memmap2", "dep:uuid"]
 shm-loom = ["shm"]
+integration-messenger = []
 distributed-tracing = ["velo-observability/distributed-tracing"]
 
 [dependencies]
@@ -75,6 +76,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 paste = "1"
 tempfile = "3"
 loom = "0.7"
+velo-messenger = { path = "../velo-messenger", default-features = false }
 
 [build-dependencies]
 tonic-build = "0.13.1"
