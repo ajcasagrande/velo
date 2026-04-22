@@ -221,11 +221,43 @@ impl Ring {
         head_atom.store(head.wrapping_add(1), Ordering::Release);
         Some(len)
     }
+
+    /// Spin-then-yield loop around `try_push`. Phase 1 hot-spins for up to
+    /// 10µs, phase 2 yields the thread, overall bounded by `timeout`. On
+    /// timeout returns `RingError::Full` with the last observed head/tail.
+    pub(crate) fn push_spin(
+        &self,
+        bytes: &[u8],
+        timeout: std::time::Duration,
+    ) -> std::result::Result<(), RingError> {
+        let deadline = std::time::Instant::now() + timeout;
+        let hot_spin_until =
+            std::time::Instant::now() + std::time::Duration::from_micros(10);
+        loop {
+            match self.try_push(bytes) {
+                Ok(()) => return Ok(()),
+                Err(e @ RingError::SlotTooSmall { .. }) => return Err(e),
+                Err(e @ RingError::Full { .. }) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(e);
+                    }
+                    if now < hot_spin_until {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     #[test]
@@ -281,5 +313,41 @@ mod tests {
             r.try_push(&too_big),
             Err(RingError::SlotTooSmall { .. })
         ));
+    }
+
+    #[test]
+    fn push_spin_blocks_until_consumer_drains() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ring.shm");
+        let r = std::sync::Arc::new(
+            Ring::create(&path, 2, 64, RingPeerId(1)).unwrap()
+        );
+        // Fill the 2-slot ring.
+        r.try_push(b"a").unwrap();
+        r.try_push(b"b").unwrap();
+
+        let r2 = r.clone();
+        let consumer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let mut buf = Vec::new();
+            r2.try_pop_into(&mut buf);
+        });
+
+        // Should block ~50ms, succeed.
+        let start = std::time::Instant::now();
+        r.push_spin(b"c", Duration::from_secs(1))
+            .expect("push should eventually succeed");
+        assert!(start.elapsed() >= Duration::from_millis(40));
+        consumer.join().unwrap();
+    }
+
+    #[test]
+    fn push_spin_times_out() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ring.shm");
+        let r = Ring::create(&path, 1, 64, RingPeerId(1)).unwrap();
+        r.try_push(b"a").unwrap();
+        let err = r.push_spin(b"b", Duration::from_millis(30)).unwrap_err();
+        assert!(matches!(err, RingError::Full { .. }));
     }
 }
