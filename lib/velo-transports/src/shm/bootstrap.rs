@@ -68,9 +68,7 @@ pub(crate) async fn write_hello<W: AsyncWriteExt + Unpin>(
 }
 
 /// Read one Hello frame. Validates frame type + length before decoding.
-pub(crate) async fn read_hello<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
-) -> Result<HelloFrame> {
+pub(crate) async fn read_hello<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<HelloFrame> {
     let ty = reader.read_u8().await.context("read frame type")?;
     if ty != FRAME_HELLO {
         bail!("expected Hello (0x01), got 0x{:02x}", ty);
@@ -80,7 +78,10 @@ pub(crate) async fn read_hello<R: AsyncReadExt + Unpin>(
         bail!("Hello body too large: {}", len);
     }
     let mut body = vec![0u8; len as usize];
-    reader.read_exact(&mut body).await.context("read Hello body")?;
+    reader
+        .read_exact(&mut body)
+        .await
+        .context("read Hello body")?;
     decode_hello(&body)
 }
 
@@ -89,16 +90,18 @@ pub(crate) async fn write_control<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     frame_type: u8,
 ) -> Result<()> {
-    writer.write_all(&[frame_type]).await.context("write control")?;
+    writer
+        .write_all(&[frame_type])
+        .await
+        .context("write control")?;
     writer.flush().await?;
     Ok(())
 }
 
-use nix::sys::socket::{
-    ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg,
-};
+use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 use std::io::{IoSlice, IoSliceMut};
-use std::os::fd::RawFd;/// Send one file descriptor over a UDS via SCM_RIGHTS. The UDS must be
+use std::os::fd::RawFd;
+/// Send one file descriptor over a UDS via SCM_RIGHTS. The UDS must be
 /// SOCK_STREAM or SOCK_SEQPACKET. Sends one dummy byte (required by
 /// SCM_RIGHTS — can't send a zero-byte message with ancillary data).
 pub(crate) fn send_fd(sock_fd: RawFd, payload_fd: RawFd) -> Result<()> {
@@ -106,8 +109,7 @@ pub(crate) fn send_fd(sock_fd: RawFd, payload_fd: RawFd) -> Result<()> {
     let iov = [IoSlice::new(&dummy)];
     let fds = [payload_fd];
     let cmsg = ControlMessage::ScmRights(&fds);
-    sendmsg::<()>(sock_fd, &iov, &[cmsg], MsgFlags::empty(), None)
-        .context("sendmsg SCM_RIGHTS")?;
+    sendmsg::<()>(sock_fd, &iov, &[cmsg], MsgFlags::empty(), None).context("sendmsg SCM_RIGHTS")?;
     Ok(())
 }
 
@@ -116,13 +118,8 @@ pub(crate) fn recv_fd(sock_fd: RawFd) -> Result<RawFd> {
     let mut dummy = [0u8; 1];
     let mut iov = [IoSliceMut::new(&mut dummy)];
     let mut cmsg_buf = nix::cmsg_space!(RawFd);
-    let msg = recvmsg::<()>(
-        sock_fd,
-        &mut iov,
-        Some(&mut cmsg_buf),
-        MsgFlags::empty(),
-    )
-    .context("recvmsg SCM_RIGHTS")?;
+    let msg = recvmsg::<()>(sock_fd, &mut iov, Some(&mut cmsg_buf), MsgFlags::empty())
+        .context("recvmsg SCM_RIGHTS")?;
     for cm in msg.cmsgs()? {
         if let ControlMessageOwned::ScmRights(fds) = cm {
             if let Some(&fd) = fds.first() {
@@ -203,7 +200,23 @@ pub(crate) async fn accept_and_handshake(
     let peer_hello = read_hello(&mut uds).await?;
     let peer_id = InstanceId::from(uuid::Uuid::from_u128(peer_hello.instance_id));
 
-    let our_ring_path = runtime_dir.join(format!("{}-to-{}.ring", our_id, peer_id));
+    // Unique per-handshake path. A deterministic `{our_id}-to-{peer_id}.ring`
+    // is unsafe under concurrent accepts from the same peer: the second
+    // `Ring::create` truncates the file (OpenOptions::truncate(true) +
+    // set_len(total)) while the previous connection's writer_task and the
+    // peer's reader_task still hold mmaps into it — any slot access after
+    // that point SIGBUSes. Matching the connect side's nanosecond-unique
+    // suffix closes the race at the cost of one extra stale file on peer
+    // reconnect (cleaned up with the runtime_dir).
+    let our_ring_path = runtime_dir.join(format!(
+        "{}-to-{}-{}.ring",
+        our_id,
+        peer_id,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     let outbound = Ring::create(
         &our_ring_path,
         ring_capacity,
@@ -286,11 +299,10 @@ mod tests {
         drop(sent_file);
 
         let b_std = b.into_std().unwrap();
-        let received_fd =
-            tokio::task::spawn_blocking(move || recv_fd(b_std.as_raw_fd()))
-                .await
-                .unwrap()
-                .unwrap();
+        let received_fd = tokio::task::spawn_blocking(move || recv_fd(b_std.as_raw_fd()))
+            .await
+            .unwrap()
+            .unwrap();
 
         // Read through the received FD to confirm it points to the same file.
         let mut f = unsafe { std::fs::File::from_raw_fd(received_fd) };
