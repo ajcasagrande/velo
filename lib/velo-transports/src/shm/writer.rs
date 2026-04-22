@@ -34,7 +34,7 @@ pub(crate) struct WriteTask {
 }
 
 impl WriteTask {
-    fn on_error(self, e: impl Into<String>) {
+    pub(crate) fn on_error(self, e: impl Into<String>) {
         self.on_error.on_error(self.header, self.payload, e.into());
     }
 }

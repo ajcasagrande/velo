@@ -246,14 +246,50 @@ impl Transport for ShmTransport {
 
     fn send_message(
         &self,
-        _instance_id: crate::InstanceId,
-        _header: Bytes,
-        _payload: Bytes,
-        _message_type: MessageType,
-        _on_error: Arc<dyn TransportErrorHandler>,
+        instance_id: crate::InstanceId,
+        header: Bytes,
+        payload: Bytes,
+        message_type: MessageType,
+        on_error: Arc<dyn TransportErrorHandler>,
     ) {
-        // Implemented in Task 14.
-        unimplemented!("wired up in Task 14")
+        let task = WriteTask {
+            msg_type: message_type,
+            header,
+            payload,
+            on_error,
+        };
+
+        // Fast path: connection exists.
+        if let Some(handle) = self.connections.get(&instance_id) {
+            match handle.tx.try_send(task) {
+                Ok(()) => return,
+                Err(flume::TrySendError::Full(t)) => {
+                    // Backpressure — fall through to async slow path on the existing tx.
+                    let tx = handle.tx.clone();
+                    let rt = self.runtime.get().cloned();
+                    drop(handle);
+                    if let Some(rt) = rt {
+                        rt.spawn(async move {
+                            if let Err(flume::SendError(t)) = tx.send_async(t).await {
+                                t.on_error("connection closed (backpressure path)");
+                            }
+                        });
+                    } else {
+                        t.on_error("transport not started");
+                    }
+                    return;
+                }
+                Err(flume::TrySendError::Disconnected(t)) => {
+                    drop(handle);
+                    self.connections
+                        .remove_if(&instance_id, |_, h| h.tx.is_disconnected());
+                    task_forward_slow(self, instance_id, t);
+                    return;
+                }
+            }
+        }
+
+        task_forward_slow(self, instance_id, task);
     }
 
     fn start(
@@ -294,4 +330,111 @@ impl Transport for ShmTransport {
     > {
         Box::pin(async move { Ok(()) })
     }
+}
+
+fn task_forward_slow(
+    t: &ShmTransport,
+    id: crate::InstanceId,
+    task: WriteTask,
+) {
+    let rt = match t.runtime.get() {
+        Some(rt) => rt.clone(),
+        None => {
+            task.on_error("transport not started");
+            return;
+        }
+    };
+    if t.frame_sink.get().is_none() {
+        task.on_error("transport not started (no frame_sink)");
+        return;
+    }
+    let frame_sink = t.frame_sink.get().unwrap().clone();
+    let peers = t.peers.clone();
+    let connections = t.connections.clone();
+    let our_id = t.our_instance_id;
+    let cancel_root = t.cancel_token.clone();
+    let ring_capacity = t.ring_capacity;
+    let ring_slot_size = t.ring_slot_size;
+    let channel_capacity = t.channel_capacity;
+    let heartbeat_interval = t.heartbeat_interval;
+    let stale_after = t.stale_after;
+
+    rt.spawn(async move {
+        let peer_info = match peers.get(&id) {
+            Some(p) => p.clone(),
+            None => {
+                task.on_error("peer not registered");
+                return;
+            }
+        };
+        let rt_dir = match super::util::runtime_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                task.on_error(format!("runtime_dir: {}", e));
+                return;
+            }
+        };
+        let bootstrap_path = match peer_info.worker_address().get_entry("shm") {
+            Ok(Some(b)) => PathBuf::from(
+                std::str::from_utf8(b.as_ref()).unwrap_or_default(),
+            ),
+            _ => {
+                task.on_error("peer missing shm endpoint");
+                return;
+            }
+        };
+
+        let (outbound, inbound, uds, _peer_id) = match super::bootstrap::connect_and_handshake(
+            &bootstrap_path,
+            our_id,
+            &rt_dir,
+            ring_capacity,
+            ring_slot_size,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                task.on_error(format!("shm handshake: {}", e));
+                return;
+            }
+        };
+
+        let (tx, rx) = flume::bounded::<WriteTask>(channel_capacity);
+        let cancel = cancel_root.child_token();
+        let health = Arc::new(ConnHealth::new());
+
+        // Send initial task.
+        if tx.try_send(task).is_err() {
+            return;
+        }
+
+        connections.insert(
+            id,
+            ConnHandle {
+                tx: tx.clone(),
+                _health: health.clone(),
+                _cancel: cancel.clone(),
+            },
+        );
+
+        tokio::spawn(super::writer::writer_task(outbound, rx, cancel.clone()));
+        tokio::spawn(super::reader::reader_task(
+            inbound,
+            frame_sink.clone(),
+            cancel.clone(),
+        ));
+
+        let uds = Arc::new(tokio::sync::Mutex::new(uds));
+        tokio::spawn(super::health::heartbeat_sender(
+            uds.clone(),
+            heartbeat_interval,
+            cancel.clone(),
+        ));
+        tokio::spawn(super::health::heartbeat_watchdog(
+            health,
+            stale_after,
+            cancel,
+        ));
+    });
 }

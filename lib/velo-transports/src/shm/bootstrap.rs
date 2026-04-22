@@ -98,9 +98,7 @@ use nix::sys::socket::{
     ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg,
 };
 use std::io::{IoSlice, IoSliceMut};
-use std::os::fd::RawFd;
-
-/// Send one file descriptor over a UDS via SCM_RIGHTS. The UDS must be
+use std::os::fd::RawFd;/// Send one file descriptor over a UDS via SCM_RIGHTS. The UDS must be
 /// SOCK_STREAM or SOCK_SEQPACKET. Sends one dummy byte (required by
 /// SCM_RIGHTS — can't send a zero-byte message with ancillary data).
 pub(crate) fn send_fd(sock_fd: RawFd, payload_fd: RawFd) -> Result<()> {
@@ -133,6 +131,100 @@ pub(crate) fn recv_fd(sock_fd: RawFd) -> Result<RawFd> {
         }
     }
     bail!("no SCM_RIGHTS received");
+}
+
+use std::path::{Path, PathBuf};
+use tokio::net::UnixStream;
+
+use super::ring::{Ring, RingPeerId};
+use crate::InstanceId;
+
+/// Outgoing handshake: connect UDS, send Hello, receive Hello.
+///
+/// Each side creates its own "producer" ring file and opens the peer's.
+/// Returns `(outbound, inbound, bootstrap_uds_stream, peer_id)`.
+pub(crate) async fn connect_and_handshake(
+    bootstrap_path: &Path,
+    our_id: InstanceId,
+    runtime_dir: &Path,
+    ring_capacity: u64,
+    ring_slot_size: usize,
+) -> Result<(Ring, Ring, UnixStream, InstanceId)> {
+    let mut uds = UnixStream::connect(bootstrap_path)
+        .await
+        .with_context(|| format!("connect bootstrap {}", bootstrap_path.display()))?;
+
+    // Create our producer ring file. Use a unique path so concurrent
+    // outbound handshakes don't collide.
+    let our_ring_path = runtime_dir.join(format!(
+        "{}-out-{}.ring",
+        our_id,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let outbound = Ring::create(
+        &our_ring_path,
+        ring_capacity,
+        ring_slot_size,
+        RingPeerId(our_id.as_u128()),
+    )?;
+
+    // Send Hello.
+    let hello = HelloFrame {
+        instance_id: our_id.as_u128(),
+        ring_path: our_ring_path.to_string_lossy().to_string(),
+        ring_capacity,
+        ring_slot_size: ring_slot_size as u64,
+    };
+    write_hello(&mut uds, &hello).await?;
+
+    // Read peer's Hello.
+    let peer_hello = read_hello(&mut uds).await?;
+    let peer_id = InstanceId::from(uuid::Uuid::from_u128(peer_hello.instance_id));
+
+    // Open the ring at peer's path for consumption.
+    let inbound_path = PathBuf::from(&peer_hello.ring_path);
+    let inbound = Ring::open(&inbound_path, RingPeerId(peer_hello.instance_id))?;
+
+    Ok((outbound, inbound, uds, peer_id))
+}
+
+/// Incoming handshake (UDS already accepted by caller).
+/// Returns `(outbound, inbound, bootstrap_uds_stream, peer_id)`.
+pub(crate) async fn accept_and_handshake(
+    mut uds: UnixStream,
+    our_id: InstanceId,
+    runtime_dir: &Path,
+    ring_capacity: u64,
+    ring_slot_size: usize,
+) -> Result<(Ring, Ring, UnixStream, InstanceId)> {
+    let peer_hello = read_hello(&mut uds).await?;
+    let peer_id = InstanceId::from(uuid::Uuid::from_u128(peer_hello.instance_id));
+
+    let our_ring_path = runtime_dir.join(format!("{}-to-{}.ring", our_id, peer_id));
+    let outbound = Ring::create(
+        &our_ring_path,
+        ring_capacity,
+        ring_slot_size,
+        RingPeerId(our_id.as_u128()),
+    )?;
+
+    let hello = HelloFrame {
+        instance_id: our_id.as_u128(),
+        ring_path: our_ring_path.to_string_lossy().to_string(),
+        ring_capacity,
+        ring_slot_size: ring_slot_size as u64,
+    };
+    write_hello(&mut uds, &hello).await?;
+
+    let inbound = Ring::open(
+        &PathBuf::from(&peer_hello.ring_path),
+        RingPeerId(peer_hello.instance_id),
+    )?;
+
+    Ok((outbound, inbound, uds, peer_id))
 }
 
 #[cfg(test)]
