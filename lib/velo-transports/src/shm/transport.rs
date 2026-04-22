@@ -413,10 +413,15 @@ impl Transport for ShmTransport {
                         fs,
                         child_cancel.clone(),
                     ));
-                    let uds = Arc::new(tokio::sync::Mutex::new(uds));
+                    let (read_half, write_half) = uds.into_split();
                     tokio::spawn(super::health::heartbeat_sender(
-                        uds.clone(),
+                        write_half,
                         heartbeat_interval,
+                        child_cancel.clone(),
+                    ));
+                    tokio::spawn(super::health::heartbeat_receiver(
+                        read_half,
+                        health.clone(),
                         child_cancel.clone(),
                     ));
                     tokio::spawn(super::health::heartbeat_watchdog(
@@ -538,10 +543,15 @@ fn task_forward_slow(
             cancel.clone(),
         ));
 
-        let uds = Arc::new(tokio::sync::Mutex::new(uds));
+        let (read_half, write_half) = uds.into_split();
         tokio::spawn(super::health::heartbeat_sender(
-            uds.clone(),
+            write_half,
             heartbeat_interval,
+            cancel.clone(),
+        ));
+        tokio::spawn(super::health::heartbeat_receiver(
+            read_half,
+            health.clone(),
             cancel.clone(),
         ));
         tokio::spawn(super::health::heartbeat_watchdog(

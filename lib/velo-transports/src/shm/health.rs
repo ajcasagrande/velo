@@ -14,12 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::net::UnixStream;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-
-use super::bootstrap::{FRAME_HEARTBEAT, write_control};
 
 #[derive(Debug)]
 pub(crate) struct ConnHealth {
@@ -49,24 +45,72 @@ fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// Periodically send Heartbeat over the bootstrap UDS.
+/// Periodically send Heartbeat over the write half of the bootstrap UDS.
 pub(crate) async fn heartbeat_sender(
-    uds: Arc<Mutex<UnixStream>>,
+    mut write: tokio::net::unix::OwnedWriteHalf,
     interval: Duration,
     cancel: CancellationToken,
 ) {
+    use tokio::io::AsyncWriteExt;
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return,
             _ = ticker.tick() => {
-                let mut g = uds.lock().await;
-                if let Err(e) = write_control(&mut *g, FRAME_HEARTBEAT).await {
+                // Write a single Heartbeat byte. Flush to push it out.
+                if let Err(e) = write.write_all(&[super::bootstrap::FRAME_HEARTBEAT]).await {
                     warn!("heartbeat write failed, cancelling: {}", e);
                     cancel.cancel();
                     return;
                 }
+                if let Err(e) = write.flush().await {
+                    warn!("heartbeat flush failed, cancelling: {}", e);
+                    cancel.cancel();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Read Heartbeat/Bye frames on the read half of the bootstrap UDS,
+/// updating `ConnHealth` and/or cancelling the connection as appropriate.
+pub(crate) async fn heartbeat_receiver(
+    mut read: tokio::net::unix::OwnedReadHalf,
+    health: Arc<ConnHealth>,
+    cancel: CancellationToken,
+) {
+    use tokio::io::AsyncReadExt;
+    use super::bootstrap::{FRAME_BYE, FRAME_HEARTBEAT};
+
+    let mut byte = [0u8; 1];
+    loop {
+        let read_res = tokio::select! {
+            _ = cancel.cancelled() => return,
+            res = read.read_exact(&mut byte) => res,
+        };
+        match read_res {
+            Ok(_) => match byte[0] {
+                FRAME_HEARTBEAT => {
+                    health.touch();
+                    debug!("peer heartbeat received");
+                }
+                FRAME_BYE => {
+                    debug!("peer sent Bye, cancelling connection");
+                    cancel.cancel();
+                    return;
+                }
+                other => {
+                    warn!("unexpected control frame 0x{:02x}, cancelling", other);
+                    cancel.cancel();
+                    return;
+                }
+            },
+            Err(e) => {
+                debug!("UDS read ended: {} — cancelling connection", e);
+                cancel.cancel();
+                return;
             }
         }
     }
