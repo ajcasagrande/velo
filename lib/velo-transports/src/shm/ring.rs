@@ -52,6 +52,14 @@ pub(crate) struct Ring {
 unsafe impl Send for Ring {}
 unsafe impl Sync for Ring {}
 
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub(crate) enum RingError {
+    #[error("ring full (tail={tail}, head={head}, capacity={capacity})")]
+    Full { tail: u64, head: u64, capacity: u64 },
+    #[error("payload {bytes}B exceeds slot max payload {max}B")]
+    SlotTooSmall { bytes: usize, max: usize },
+}
+
 impl Ring {
     /// Create a new ring backed by `path`. File is created and truncated.
     pub(crate) fn create(
@@ -156,6 +164,63 @@ impl Ring {
     pub(crate) fn max_payload(&self) -> usize {
         self.slot_size - SLOT_LEN_PREFIX
     }
+
+    /// Non-blocking push. Returns `Full` if no slot available, or
+    /// `SlotTooSmall` if `bytes` exceeds `max_payload()`.
+    #[inline]
+    pub(crate) fn try_push(&self, bytes: &[u8]) -> std::result::Result<(), RingError> {
+        let max = self.max_payload();
+        if bytes.len() > max {
+            return Err(RingError::SlotTooSmall { bytes: bytes.len(), max });
+        }
+        let tail_atom = unsafe { &*self.tail };
+        let head_atom = unsafe { &*self.head };
+        let tail = tail_atom.load(Ordering::Relaxed);
+        let head = head_atom.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= self.capacity {
+            return Err(RingError::Full { tail, head, capacity: self.capacity });
+        }
+        let idx = (tail & self.mask) as usize;
+        let slot_ptr = unsafe { self.base.add(idx * self.slot_size) };
+        unsafe {
+            (slot_ptr as *mut u32).write_unaligned(bytes.len() as u32);
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                slot_ptr.add(SLOT_LEN_PREFIX),
+                bytes.len(),
+            );
+        }
+        tail_atom.store(tail.wrapping_add(1), Ordering::Release);
+        Ok(())
+    }
+
+    /// Non-blocking pop. Overwrites `dst` with the next message, or returns
+    /// `None` when empty.
+    #[inline]
+    pub(crate) fn try_pop_into(&self, dst: &mut Vec<u8>) -> Option<usize> {
+        let tail_atom = unsafe { &*self.tail };
+        let head_atom = unsafe { &*self.head };
+        let head = head_atom.load(Ordering::Relaxed);
+        let tail = tail_atom.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let idx = (head & self.mask) as usize;
+        let slot_ptr = unsafe { self.base.add(idx * self.slot_size) };
+        let len = unsafe { (slot_ptr as *const u32).read_unaligned() } as usize;
+        dst.clear();
+        dst.reserve(len);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                slot_ptr.add(SLOT_LEN_PREFIX),
+                dst.as_mut_ptr(),
+                len,
+            );
+            dst.set_len(len);
+        }
+        head_atom.store(head.wrapping_add(1), Ordering::Release);
+        Some(len)
+    }
 }
 
 #[cfg(test)]
@@ -186,5 +251,35 @@ mod tests {
         Ring::create(&path, 16, 64, RingPeerId(1)).unwrap();
         let err = Ring::open(&path, RingPeerId(2)).unwrap_err();
         assert!(err.to_string().contains("producer mismatch"));
+    }
+
+    #[test]
+    fn try_push_then_try_pop_round_trips() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ring.shm");
+        let r = Ring::create(&path, 16, 128, RingPeerId(42)).unwrap();
+
+        assert!(r.try_push(b"hello").is_ok());
+        assert!(r.try_push(b"world").is_ok());
+
+        let mut out = Vec::with_capacity(128);
+        assert_eq!(r.try_pop_into(&mut out), Some(5));
+        assert_eq!(&out[..], b"hello");
+        assert_eq!(r.try_pop_into(&mut out), Some(5));
+        assert_eq!(&out[..], b"world");
+        assert_eq!(r.try_pop_into(&mut out), None);
+    }
+
+    #[test]
+    fn try_push_rejects_oversized_payload() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ring.shm");
+        let r = Ring::create(&path, 16, 64, RingPeerId(1)).unwrap();
+        // slot_size=64, so max_payload = 60.
+        let too_big = vec![0u8; 61];
+        assert!(matches!(
+            r.try_push(&too_big),
+            Err(RingError::SlotTooSmall { .. })
+        ));
     }
 }
