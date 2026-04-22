@@ -1,2 +1,190 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+
+//! SPSC ring backed by an mmap'd file under /dev/shm.
+//!
+//! Layout (see `VELO_SHM_SPEC.md` section 3):
+//!
+//!   offset  size  field
+//!     0      8    capacity (u64, power of 2)
+//!     8      8    slot_size (u64)
+//!    16      1    schema_version (u8)
+//!    17     16    producer_instance_id (u128)
+//!    33     95    reserved
+//!   128      8    head (AtomicU64)
+//!   136    120    pad
+//!   256      8    tail (AtomicU64)
+//!   264    120    pad
+//!   384    .      slots[capacity], each = [u32 len][payload...]
+
+use std::fs::OpenOptions;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result, bail};
+use memmap2::{MmapMut, MmapOptions};
+
+pub(crate) const SCHEMA_V1: u8 = 1;
+pub(crate) const HEADER_SIZE: usize = 384;
+pub(crate) const SLOT_LEN_PREFIX: usize = 4;
+
+/// InstanceId matches `velo_common::InstanceId` (Uuid). Stored as raw
+/// `u128` bytes at offset 17 so the reader can sanity-check the producer
+/// without linking against velo-common at the ring layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RingPeerId(pub u128);
+
+/// SPSC ring on shared memory. One producer, one consumer.
+#[derive(Debug)]
+pub(crate) struct Ring {
+    _mmap: MmapMut,
+    capacity: u64,
+    mask: u64,
+    slot_size: usize,
+    base: *mut u8,
+    head: *const AtomicU64,
+    tail: *const AtomicU64,
+    peer_id: RingPeerId,
+}
+
+// SAFETY: the pointers into the mmap are valid for the Ring's lifetime;
+// all shared-state access goes through the AtomicU64 head/tail.
+unsafe impl Send for Ring {}
+unsafe impl Sync for Ring {}
+
+impl Ring {
+    /// Create a new ring backed by `path`. File is created and truncated.
+    pub(crate) fn create(
+        path: &Path,
+        capacity: u64,
+        slot_size: usize,
+        producer_id: RingPeerId,
+    ) -> Result<Self> {
+        assert!(capacity.is_power_of_two(), "capacity must be power of 2");
+        assert!(slot_size > SLOT_LEN_PREFIX, "slot_size must exceed len prefix");
+        let total = HEADER_SIZE + (capacity as usize) * slot_size;
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create_dir_all {}", parent.display()))?;
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .with_context(|| format!("create ring file {}", path.display()))?;
+        file.set_len(total as u64)?;
+        let mut mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
+
+        // Init header before reading it back.
+        unsafe {
+            let p = mmap.as_mut_ptr();
+            (p as *mut u64).write_unaligned(capacity);
+            (p.add(8) as *mut u64).write_unaligned(slot_size as u64);
+            p.add(16).write(SCHEMA_V1);
+            (p.add(17) as *mut u128).write_unaligned(producer_id.0);
+        }
+
+        let ring = Self::from_mmap(mmap, producer_id);
+        (unsafe { &*ring.head }).store(0, Ordering::Relaxed);
+        (unsafe { &*ring.tail }).store(0, Ordering::Relaxed);
+        Ok(ring)
+    }
+
+    /// Open an existing ring file. Validates schema version + producer_id.
+    pub(crate) fn open(path: &Path, expect_producer: RingPeerId) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("open ring file {}", path.display()))?;
+        let len = file.metadata()?.len() as usize;
+        if len < HEADER_SIZE {
+            bail!("ring file too small: {}", len);
+        }
+        let mmap = unsafe { MmapOptions::new().len(len).map_mut(&file)? };
+
+        let ptr = mmap.as_ptr();
+        let version = unsafe { ptr.add(16).read() };
+        if version != SCHEMA_V1 {
+            bail!(
+                "ring schema mismatch: got {}, expected {}",
+                version, SCHEMA_V1
+            );
+        }
+        let found_id =
+            RingPeerId(unsafe { (ptr.add(17) as *const u128).read_unaligned() });
+        if found_id != expect_producer {
+            bail!(
+                "ring producer mismatch: got {:x}, expected {:x}",
+                found_id.0, expect_producer.0
+            );
+        }
+        Ok(Self::from_mmap(mmap, expect_producer))
+    }
+
+    fn from_mmap(mmap: MmapMut, peer_id: RingPeerId) -> Self {
+        let ptr = mmap.as_ptr() as *mut u8;
+        let capacity = unsafe { (ptr as *const u64).read_unaligned() };
+        let slot_size =
+            unsafe { (ptr.add(8) as *const u64).read_unaligned() } as usize;
+        let head = unsafe { ptr.add(128) as *const AtomicU64 };
+        let tail = unsafe { ptr.add(256) as *const AtomicU64 };
+        let base = unsafe { ptr.add(HEADER_SIZE) };
+        Self {
+            _mmap: mmap,
+            capacity,
+            mask: capacity.wrapping_sub(1),
+            slot_size,
+            base,
+            head,
+            tail,
+            peer_id,
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> u64 {
+        self.capacity
+    }
+    pub(crate) fn slot_size(&self) -> usize {
+        self.slot_size
+    }
+    pub(crate) fn max_payload(&self) -> usize {
+        self.slot_size - SLOT_LEN_PREFIX
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn create_and_open_round_trip_header() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ring.shm");
+        let id = RingPeerId(0xDEAD_BEEF_CAFE_F00D_0011_2233_4455_6677u128);
+
+        let r = Ring::create(&path, 64, 128, id).expect("create");
+        assert_eq!(r.capacity(), 64);
+        assert_eq!(r.slot_size(), 128);
+        drop(r);
+
+        let r2 = Ring::open(&path, id).expect("open");
+        assert_eq!(r2.capacity(), 64);
+        assert_eq!(r2.slot_size(), 128);
+    }
+
+    #[test]
+    fn open_rejects_wrong_producer_id() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ring.shm");
+        Ring::create(&path, 16, 64, RingPeerId(1)).unwrap();
+        let err = Ring::open(&path, RingPeerId(2)).unwrap_err();
+        assert!(err.to_string().contains("producer mismatch"));
+    }
+}
