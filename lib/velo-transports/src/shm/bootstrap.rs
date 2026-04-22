@@ -94,6 +94,47 @@ pub(crate) async fn write_control<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
+use nix::sys::socket::{
+    ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg,
+};
+use std::io::{IoSlice, IoSliceMut};
+use std::os::fd::RawFd;
+
+/// Send one file descriptor over a UDS via SCM_RIGHTS. The UDS must be
+/// SOCK_STREAM or SOCK_SEQPACKET. Sends one dummy byte (required by
+/// SCM_RIGHTS — can't send a zero-byte message with ancillary data).
+pub(crate) fn send_fd(sock_fd: RawFd, payload_fd: RawFd) -> Result<()> {
+    let dummy = [0u8; 1];
+    let iov = [IoSlice::new(&dummy)];
+    let fds = [payload_fd];
+    let cmsg = ControlMessage::ScmRights(&fds);
+    sendmsg::<()>(sock_fd, &iov, &[cmsg], MsgFlags::empty(), None)
+        .context("sendmsg SCM_RIGHTS")?;
+    Ok(())
+}
+
+/// Receive one file descriptor via SCM_RIGHTS. Consumes one dummy byte.
+pub(crate) fn recv_fd(sock_fd: RawFd) -> Result<RawFd> {
+    let mut dummy = [0u8; 1];
+    let mut iov = [IoSliceMut::new(&mut dummy)];
+    let mut cmsg_buf = nix::cmsg_space!(RawFd);
+    let msg = recvmsg::<()>(
+        sock_fd,
+        &mut iov,
+        Some(&mut cmsg_buf),
+        MsgFlags::empty(),
+    )
+    .context("recvmsg SCM_RIGHTS")?;
+    for cm in msg.cmsgs()? {
+        if let ControlMessageOwned::ScmRights(fds) = cm {
+            if let Some(&fd) = fds.first() {
+                return Ok(fd);
+            }
+        }
+    }
+    bail!("no SCM_RIGHTS received");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +172,39 @@ mod tests {
 
         let back = read_hello(&mut b).await.unwrap();
         assert_eq!(back, h);
+    }
+
+    #[tokio::test]
+    async fn scm_rights_fd_passes_across_uds_pair() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use tokio::net::UnixStream;
+
+        let (a, b) = UnixStream::pair().unwrap();
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"hello fd").unwrap();
+        let sent_file = std::fs::File::open(file.path()).unwrap();
+        let sent_fd = sent_file.as_raw_fd();
+
+        let a_std = a.into_std().unwrap();
+        tokio::task::spawn_blocking(move || {
+            send_fd(a_std.as_raw_fd(), sent_fd).unwrap();
+        })
+        .await
+        .unwrap();
+        drop(sent_file);
+
+        let b_std = b.into_std().unwrap();
+        let received_fd =
+            tokio::task::spawn_blocking(move || recv_fd(b_std.as_raw_fd()))
+                .await
+                .unwrap()
+                .unwrap();
+
+        // Read through the received FD to confirm it points to the same file.
+        let mut f = unsafe { std::fs::File::from_raw_fd(received_fd) };
+        let mut contents = String::new();
+        std::io::Read::read_to_string(&mut f, &mut contents).unwrap();
+        assert_eq!(contents, "hello fd");
     }
 }
