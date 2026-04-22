@@ -157,7 +157,6 @@ mod tests {
 
     #[tokio::test]
     async fn read_write_hello_over_pipe() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut a, mut b) = tokio::io::duplex(8192);
 
         let h = HelloFrame {
