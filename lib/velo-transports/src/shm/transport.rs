@@ -15,7 +15,6 @@ use futures::future::BoxFuture;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-#[allow(unused_imports)]
 use tracing::{error, info};
 use velo_observability::VeloMetrics;
 
@@ -306,13 +305,127 @@ impl Transport for ShmTransport {
             instance_id, self.our_instance_id,
             "ShmTransport was built with a different InstanceId"
         );
+
+        // mpsc -> flume router. Reader tasks push DecodedFrame
+        // (MessageType, header, payload) into this mpsc; the router
+        // dispatches to the appropriate TransportAdapter channel based
+        // on MessageType (same pattern as tcp::listener::route_frame).
+        let (frame_tx, mut frame_rx) = mpsc::channel::<DecodedFrame>(1024);
+        let _ = self.frame_sink.set(frame_tx);
+
+        let adapter = channels.clone();
+        rt.spawn(async move {
+            while let Some((msg_type, header, payload)) = frame_rx.recv().await {
+                let sender = match msg_type {
+                    MessageType::Message => &adapter.message_stream,
+                    MessageType::Response | MessageType::ShuttingDown => {
+                        &adapter.response_stream
+                    }
+                    MessageType::Ack | MessageType::Event => &adapter.event_stream,
+                };
+                if sender.send_async((header, payload)).await.is_err() {
+                    error!("shm router: downstream {:?} channel closed", msg_type);
+                    break;
+                }
+            }
+        });
+
+        let listener = self
+            .listener
+            .lock()
+            .expect("listener mutex")
+            .take()
+            .expect("start called twice");
+        let connections = self.connections.clone();
+        let runtime = rt.clone();
+        let cancel = self.cancel_token.clone();
+        let our_id = self.our_instance_id;
+        let ring_capacity = self.ring_capacity;
+        let ring_slot_size = self.ring_slot_size;
+        let channel_capacity = self.channel_capacity;
+        let heartbeat_interval = self.heartbeat_interval;
+        let stale_after = self.stale_after;
+        let frame_sink = self.frame_sink.get().expect("frame_sink set above").clone();
+
         Box::pin(async move {
-            info!(
-                "ShmTransport started, bootstrap UDS at {}",
-                self.bootstrap_uds_path.display()
-            );
-            // Accept loop lands in Task 15.
-            Ok(())
+            info!("ShmTransport accept loop starting");
+            loop {
+                let conn_fut = listener.accept();
+                let uds = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    res = conn_fut => match res {
+                        Ok((s, _)) => s,
+                        Err(e) => {
+                            error!("shm accept error: {}", e);
+                            continue;
+                        }
+                    }
+                };
+
+                let fs = frame_sink.clone();
+                let conns_c = connections.clone();
+                let cancel_c = cancel.clone();
+                let rt_dir = match super::util::runtime_dir() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        error!("runtime_dir: {}", e);
+                        continue;
+                    }
+                };
+
+                runtime.spawn(async move {
+                    let handshake = super::bootstrap::accept_and_handshake(
+                        uds,
+                        our_id,
+                        &rt_dir,
+                        ring_capacity,
+                        ring_slot_size,
+                    )
+                    .await;
+                    let (outbound, inbound, uds, peer_id) = match handshake {
+                        Ok(t) => t,
+                        Err(e) => {
+                            error!("shm accept handshake: {}", e);
+                            return;
+                        }
+                    };
+
+                    let (tx, rx) = flume::bounded::<WriteTask>(channel_capacity);
+                    let child_cancel = cancel_c.child_token();
+                    let health = Arc::new(ConnHealth::new());
+
+                    conns_c.insert(
+                        peer_id,
+                        ConnHandle {
+                            tx: tx.clone(),
+                            _health: health.clone(),
+                            _cancel: child_cancel.clone(),
+                        },
+                    );
+
+                    tokio::spawn(super::writer::writer_task(
+                        outbound,
+                        rx,
+                        child_cancel.clone(),
+                    ));
+                    tokio::spawn(super::reader::reader_task(
+                        inbound,
+                        fs,
+                        child_cancel.clone(),
+                    ));
+                    let uds = Arc::new(tokio::sync::Mutex::new(uds));
+                    tokio::spawn(super::health::heartbeat_sender(
+                        uds.clone(),
+                        heartbeat_interval,
+                        child_cancel.clone(),
+                    ));
+                    tokio::spawn(super::health::heartbeat_watchdog(
+                        health,
+                        stale_after,
+                        child_cancel,
+                    ));
+                });
+            }
         })
     }
 
