@@ -25,6 +25,8 @@ use tokio::task::JoinSet;
 use tokio::time::sleep;
 use velo_messenger::{Handler, Messenger};
 use velo_transports::Transport;
+#[cfg(feature = "shm")]
+use velo_transports::shm::ShmTransportBuilder;
 use velo_transports::tcp::TcpTransportBuilder;
 #[cfg(unix)]
 use velo_transports::uds::UdsTransportBuilder;
@@ -35,6 +37,8 @@ enum TransportType {
     Tcp,
     #[cfg(unix)]
     Uds,
+    #[cfg(feature = "shm")]
+    Shm,
 }
 
 /// Create a transport based on the selected type.
@@ -57,6 +61,17 @@ async fn new_transport(transport_type: &TransportType) -> Arc<dyn Transport> {
             Arc::new(
                 UdsTransportBuilder::new()
                     .socket_path(&socket_path)
+                    .build()
+                    .unwrap(),
+            )
+        }
+        #[cfg(feature = "shm")]
+        TransportType::Shm => {
+            let socket_path = std::env::temp_dir()
+                .join(format!("velo-throughput-shm-{}.sock", uuid::Uuid::new_v4()));
+            Arc::new(
+                ShmTransportBuilder::new()
+                    .bootstrap_socket_path(&socket_path)
                     .build()
                     .unwrap(),
             )
