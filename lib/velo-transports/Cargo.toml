@@ -65,7 +65,7 @@ zmq = { workspace = true, optional = true }
 memmap2 = { version = "0.9", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.30", features = ["sched", "net", "socket", "uio"] }
+nix = { version = "0.30", features = ["sched", "net", "socket", "uio", "hostname", "user"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
