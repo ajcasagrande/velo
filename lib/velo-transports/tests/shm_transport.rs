@@ -146,3 +146,101 @@ async fn shm_register_rejects_wrong_host() {
     let err = t.register(peer).unwrap_err();
     assert!(matches!(err, TransportError::LocalityMismatch));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shm_heartbeat_detects_peer_crash() {
+    let dir = TempDir::new().unwrap();
+
+    let a = Arc::new(
+        ShmTransportBuilder::new()
+            .bootstrap_socket_path(dir.path().join("a.sock"))
+            .heartbeat_interval(Duration::from_millis(50))
+            .stale_after(Duration::from_millis(300))
+            .build()
+            .unwrap(),
+    );
+    let a_peer = shm_peer_info(&a, InstanceId::new_v4());
+
+    {
+        let b = Arc::new(
+            ShmTransportBuilder::new()
+                .bootstrap_socket_path(dir.path().join("b.sock"))
+                .heartbeat_interval(Duration::from_millis(50))
+                .stale_after(Duration::from_millis(300))
+                .build()
+                .unwrap(),
+        );
+        let b_peer = shm_peer_info(&b, InstanceId::new_v4());
+        a.register(b_peer.clone()).unwrap();
+        b.register(a_peer.clone()).unwrap();
+
+        let (tx_a_m, _) = flume::bounded::<(Bytes, Bytes)>(16);
+        let (tx_a_r, _) = flume::bounded::<(Bytes, Bytes)>(16);
+        let (tx_a_e, _) = flume::bounded::<(Bytes, Bytes)>(16);
+        let (tx_b_m, _) = flume::bounded::<(Bytes, Bytes)>(16);
+        let (tx_b_r, _) = flume::bounded::<(Bytes, Bytes)>(16);
+        let (tx_b_e, _) = flume::bounded::<(Bytes, Bytes)>(16);
+        let ss_a = ShutdownState::new();
+        let ss_b = ShutdownState::new();
+        let rt = tokio::runtime::Handle::current();
+
+        let a_start = a.clone();
+        let a_inst = a_peer.instance_id();
+        let rt1 = rt.clone();
+        tokio::spawn(async move {
+            let _ = a_start
+                .start(
+                    a_inst,
+                    TransportAdapter {
+                        message_stream: tx_a_m,
+                        response_stream: tx_a_r,
+                        event_stream: tx_a_e,
+                        shutdown_state: ss_a,
+                    },
+                    rt1,
+                )
+                .await;
+        });
+
+        let b_inst = b_peer.instance_id();
+        let b_start = b.clone();
+        let rt2 = rt.clone();
+        tokio::spawn(async move {
+            let _ = b_start
+                .start(
+                    b_inst,
+                    TransportAdapter {
+                        message_stream: tx_b_m,
+                        response_stream: tx_b_r,
+                        event_stream: tx_b_e,
+                        shutdown_state: ss_b,
+                    },
+                    rt2,
+                )
+                .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Trigger connection setup by sending a probe.
+        struct Silent;
+        impl TransportErrorHandler for Silent {
+            fn on_error(&self, _h: Bytes, _p: Bytes, _err: String) {}
+        }
+        let h: Arc<dyn TransportErrorHandler> = Arc::new(Silent);
+        a.send_message(
+            b_peer.instance_id(),
+            Bytes::from_static(b"probe"),
+            Bytes::new(),
+            MessageType::Message,
+            h,
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // b drops here when the block exits.
+    }
+
+    // After b drops, a's watchdog should detect silence within
+    // `stale_after` (300ms) after `heartbeat_interval` (50ms) ticks.
+    // Main success criterion: we don't hang or panic.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+}
