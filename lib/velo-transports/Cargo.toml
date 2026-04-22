@@ -18,6 +18,7 @@ http = ["dep:axum"]
 nats = ["dep:async-nats", "dep:bs58"]
 grpc = ["dep:tonic", "dep:prost", "dep:tower", "dep:hyper", "dep:http", "dep:http-body", "dep:http-body-util", "dep:hyper-util", "dep:tokio-stream"]
 zmq = ["dep:zmq"]
+shm = ["dep:memmap2"]
 distributed-tracing = ["velo-observability/distributed-tracing"]
 
 [dependencies]
@@ -60,9 +61,10 @@ http-body-util = { version = "0.1", optional = true }
 hyper-util = { version = "0.1", optional = true, features = ["tokio", "server", "server-auto"] }
 tokio-stream = { version = "0.1", optional = true, features = ["sync"] }
 zmq = { workspace = true, optional = true }
+memmap2 = { version = "0.9", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.30", features = ["sched", "net"] }
+nix = { version = "0.30", features = ["sched", "net", "socket", "uio"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }

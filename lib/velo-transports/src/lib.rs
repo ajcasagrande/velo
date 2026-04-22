@@ -37,6 +37,9 @@ pub mod utils;
 #[cfg(unix)]
 pub mod uds;
 
+#[cfg(feature = "shm")]
+pub mod shm;
+
 // #[cfg(feature = "ucx")]
 // pub mod ucx;
 
