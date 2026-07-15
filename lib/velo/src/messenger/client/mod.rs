@@ -224,6 +224,76 @@ impl ActiveMessageClient {
         Ok(())
     }
 
+    /// Discovery-free bootstrap: connect to a peer at a known transport `address`
+    /// (no identity known yet), run the `_hello` handshake, register the peer, and
+    /// return its self-reported [`PeerInfo`].
+    ///
+    /// We register a provisional peer (throwaway `InstanceId` + the known address) so
+    /// the existing id-routed send path can deliver the initial `_hello`; the
+    /// responder registers us and — via the `peer_info` it now returns in
+    /// [`HandlersResponse`](crate::messenger::server::system_handlers::HandlersResponse)
+    /// — hands back its real identity, which we register and return. Identity stays
+    /// server-authoritative (the peer reports its own id), so nothing here can forge
+    /// or collide an `InstanceId`.
+    pub(crate) async fn connect(
+        &self,
+        address: velo_ext::WorkerAddress,
+    ) -> Result<velo_ext::PeerInfo> {
+        use crate::messenger::server::system_handlers::{HandlersResponse, HelloRequest};
+
+        // Provisional peer at the known address so `send_message` can route the
+        // initial `_hello`; its id is a throwaway the responder replaces.
+        let provisional = velo_ext::PeerInfo::new(InstanceId::new_v4(), address);
+        let provisional_id = provisional.instance_id();
+        self.backend.register_peer(provisional)?;
+
+        let request = HelloRequest {
+            peer_info: self.backend.peer_info(),
+        };
+        let payload = serde_json::to_vec(&request)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize _hello request: {}", e))?;
+
+        let mut outcome = self.register_outcome()?;
+        let response_id = outcome.response_id();
+        let message = crate::messenger::common::ActiveMessage {
+            metadata: crate::messenger::common::messages::MessageMetadata::new_unary(
+                response_id,
+                "_hello".to_string(),
+                None,
+            ),
+            payload: bytes::Bytes::from(payload),
+        };
+        let send_outcome = self.send_message(provisional_id, message)?;
+
+        let result = tokio::time::timeout(self.handshake_timeout, async {
+            if let SendOutcome::Backpressured(bp) = send_outcome {
+                bp.await;
+            }
+            outcome.recv().await
+        })
+        .await;
+        let response_bytes = match result {
+            Ok(Ok(Some(bytes))) => bytes,
+            Ok(Ok(None)) => anyhow::bail!("Expected response from _hello, got empty acknowledgment"),
+            Ok(Err(err)) => anyhow::bail!("connect handshake failed: {}", err),
+            Err(_elapsed) => anyhow::bail!(
+                "connect handshake timed out after {:?}",
+                self.handshake_timeout
+            ),
+        };
+        let response: HandlersResponse = serde_json::from_slice(&response_bytes)
+            .map_err(|e| anyhow::anyhow!("Failed to deserialize _hello response: {}", e))?;
+        let peer_info = response.peer_info.ok_or_else(|| {
+            anyhow::anyhow!("peer's _hello response carried no peer_info (peer predates connect support)")
+        })?;
+
+        // Register the peer under its real identity and cache its handler list.
+        let real_id = peer_info.instance_id();
+        self.backend.register_peer(peer_info.clone())?;
+        self.peer_registry.update_handlers(real_id, response.handlers);
+        Ok(peer_info)
+    }
+
     /// Ensure a peer is ready for communication (performs handshake if needed)
     pub(crate) async fn ensure_peer_ready(&self, target: InstanceId, handler: &str) -> Result<()> {
         // 1. Check if peer is registered

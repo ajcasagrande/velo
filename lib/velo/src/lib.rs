@@ -37,6 +37,38 @@ pub use velo_ext::{InstanceId, PeerInfo, Transport, WorkerAddress, WorkerId};
 // Public re-exports for the velo-ext crate.
 pub use velo_ext as ext;
 
+/// A transport-qualified address to [`Velo::connect`] to when the peer's
+/// `InstanceId` is not yet known — only its location (a well-known DNS:port, a
+/// fixed socket path). Generic over velo's connection-oriented transports.
+#[derive(Debug, Clone)]
+pub enum Endpoint {
+    /// A TCP `host:port`.
+    Tcp(std::net::SocketAddr),
+    /// A Unix domain socket path (unix only).
+    #[cfg(unix)]
+    Uds(std::path::PathBuf),
+}
+
+impl Endpoint {
+    /// Render this endpoint as a single-entry [`WorkerAddress`] whose transport key
+    /// + endpoint bytes the target transport's `register`/connect path accepts.
+    fn to_worker_address(&self) -> anyhow::Result<WorkerAddress> {
+        let mut builder = crate::transports::address::WorkerAddressBuilder::new();
+        match self {
+            Endpoint::Tcp(addr) => builder
+                .add_entry("tcp", format!("tcp://{addr}").into_bytes())
+                .map_err(|e| anyhow::anyhow!("building tcp endpoint address: {e}"))?,
+            #[cfg(unix)]
+            Endpoint::Uds(path) => builder
+                .add_entry("uds", format!("uds://{}", path.display()).into_bytes())
+                .map_err(|e| anyhow::anyhow!("building uds endpoint address: {e}"))?,
+        };
+        builder
+            .build()
+            .map_err(|e| anyhow::anyhow!("building endpoint WorkerAddress: {e}"))
+    }
+}
+
 // Messenger surface
 pub use crate::messenger::{
     AmHandlerBuilder, AmSendBuilder, AmSyncBuilder, AsyncExecutor, Context, DispatchMode, Handler,
@@ -479,6 +511,27 @@ impl Velo {
         self.messenger.register_peer(peer_info)
     }
 
+    /// Discovery-free bootstrap: connect to a peer at a known transport
+    /// [`Endpoint`] (its `InstanceId` not yet known), run the `_hello` handshake,
+    /// register the peer for normal messaging, and return its self-reported
+    /// [`PeerInfo`].
+    ///
+    /// This is the address-first counterpart to
+    /// [`register_peer`](Self::register_peer) (which needs the peer's full
+    /// `PeerInfo` up front) and
+    /// [`discover_and_register_peer`](Self::discover_and_register_peer) (which needs
+    /// a [`PeerDiscovery`] backend). Identity stays server-authoritative — the peer
+    /// reports its own id in the handshake — so no `InstanceId` can be forged or
+    /// collided.
+    pub async fn connect(&self, endpoint: Endpoint) -> Result<PeerInfo> {
+        let address = endpoint.to_worker_address()?;
+        let peer_info = self.messenger.connect(address).await?;
+        // Fan out to the streaming transport too (mirrors `register_peer`), so the
+        // resolved peer is usable for anchors, not just active messages.
+        self.register_peer(peer_info.clone())?;
+        Ok(peer_info)
+    }
+
     /// Discover a peer by instance_id and register it for communication.
     ///
     /// Resolves the [`PeerInfo`] through the configured [`PeerDiscovery`]
@@ -747,5 +800,61 @@ mod tests {
             velo.attach_anchor::<String>(handle).await;
 
         let _sender = result.expect("local attach should succeed");
+    }
+
+    /// `connect(Endpoint::Tcp(addr))` bootstraps a peer from its address alone — no
+    /// pre-shared `PeerInfo`, no discovery backend — and returns the peer's real
+    /// (self-reported) identity; normal messaging works over it afterward.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_by_endpoint_bootstraps_a_peer() {
+        // Server on a known loopback port, with a handler to prove routing works.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server = Velo::builder()
+            .add_transport(Arc::new(
+                crate::transports::tcp::TcpTransportBuilder::new()
+                    .from_listener(listener)
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+            ))
+            .build()
+            .await
+            .unwrap();
+        server
+            .register_handler(
+                Handler::typed_unary_async("echo", |ctx: TypedContext<u64>| async move {
+                    Ok(ctx.input + 1)
+                })
+                .build(),
+            )
+            .unwrap();
+
+        // Client knows ONLY the server's address.
+        let client = Velo::builder()
+            .add_transport(Arc::new(
+                crate::transports::tcp::TcpTransportBuilder::new()
+                    .from_listener(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+            ))
+            .build()
+            .await
+            .unwrap();
+
+        let server_peer = client.connect(Endpoint::Tcp(server_addr)).await.unwrap();
+        assert_eq!(server_peer.instance_id(), server.instance_id());
+
+        let resp: u64 = client
+            .typed_unary::<u64>("echo")
+            .unwrap()
+            .payload(&41u64)
+            .unwrap()
+            .instance(server_peer.instance_id())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp, 42);
     }
 }

@@ -379,6 +379,14 @@ impl Messenger {
         Ok(())
     }
 
+    /// Connect to a peer at a known transport `address` (its `InstanceId` unknown),
+    /// run the `_hello` handshake, register it, and return its self-reported
+    /// [`PeerInfo`]. Discovery-free bootstrap — see [`crate::Velo::connect`] for the
+    /// facade entry point and the [`Endpoint`](crate::Endpoint) constructors.
+    pub async fn connect(&self, address: velo_ext::WorkerAddress) -> Result<PeerInfo> {
+        self.client.connect(address).await
+    }
+
     /// Discover a peer by instance_id and register it for communication.
     pub async fn discover_and_register_peer(&self, instance_id: InstanceId) -> Result<()> {
         tracing::debug!(

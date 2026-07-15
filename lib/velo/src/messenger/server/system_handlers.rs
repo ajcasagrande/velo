@@ -21,6 +21,13 @@ pub struct HelloRequest {
 pub struct HandlersResponse {
     /// List of available handler names
     pub handlers: Vec<String>,
+    /// The responder's own `PeerInfo`, populated by the `_hello` handler so a
+    /// connection initiated against a raw address (see [`Velo::connect`]) can learn
+    /// the peer's identity + advertised address. `None` for `_list_handlers`.
+    ///
+    /// [`Velo::connect`]: crate::Velo::connect
+    #[serde(default)]
+    pub peer_info: Option<PeerInfo>,
 }
 
 /// Create the _hello system handler.
@@ -45,7 +52,11 @@ fn create_hello_handler() -> Handler {
             "Completed _hello handshake"
         );
 
-        Ok(HandlersResponse { handlers })
+        // Return our own PeerInfo so an address-initiated connect learns who we are.
+        Ok(HandlersResponse {
+            handlers,
+            peer_info: Some(ctx.msg.peer_info()),
+        })
     })
     .spawn()
     .build()
@@ -62,7 +73,10 @@ fn create_list_handlers_handler() -> Handler {
             "Responding to _list_handlers query"
         );
 
-        Ok(HandlersResponse { handlers })
+        Ok(HandlersResponse {
+            handlers,
+            peer_info: None,
+        })
     })
     .spawn()
     .build()
@@ -122,6 +136,7 @@ mod tests {
                 "handler2".to_string(),
                 "_system".to_string(),
             ],
+            peer_info: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
