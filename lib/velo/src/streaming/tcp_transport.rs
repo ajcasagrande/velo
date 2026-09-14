@@ -350,8 +350,16 @@ fn configure_socket(stream: &TcpStream) {
     if let Err(e) = sock.set_recv_buffer_size(1_048_576) {
         tracing::warn!("Failed to set recv buffer size: {}", e);
     }
-    if let Err(e) = sock.set_tcp_user_timeout(Some(Duration::from_secs(30))) {
-        tracing::warn!("Failed to set TCP_USER_TIMEOUT: {}", e);
+    #[cfg(any(
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "cygwin",
+    ))]
+    {
+        if let Err(e) = sock.set_tcp_user_timeout(Some(Duration::from_secs(30))) {
+            tracing::warn!("Failed to set TCP_USER_TIMEOUT: {}", e);
+        }
     }
 }
 
